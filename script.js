@@ -165,6 +165,144 @@ async function askGemini(message) {
   return data.candidates[0].content.parts[0].text;
 }
 
+async function askWikipedia(message) {
+  // Pesquisa simples na Wikipédia (PT, e se falhar EN) — sem API key + CORS (origin=*)
+  const tryLang = async (lang) => {
+    const searchUrl =
+      `https://${lang}.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(
+        message
+      )}&limit=1&namespace=0&format=json&origin=*`;
+
+    const searchRes = await fetch(searchUrl);
+    const searchData = await searchRes.json();
+    const titles = searchData?.[1];
+
+    const title = Array.isArray(titles) && titles.length ? titles[0] : null;
+    if (!title) return null;
+
+    const summaryUrl = `https://${lang}.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(
+      title
+    )}`;
+    const summaryRes = await fetch(summaryUrl);
+    const summaryData = await summaryRes.json();
+
+    const extract = summaryData?.extract;
+    const pageUrl = summaryData?.content_urls?.desktop?.page;
+
+    if (!extract) return null;
+
+    const label = lang === "pt" ? "Wikipédia" : "Wikipedia";
+    return `Pesquisa (${label}): ${title}\n\n${extract}${
+      pageUrl ? `\n\nFonte: ${pageUrl}` : ""
+    }`;
+  };
+
+  return (await tryLang("pt")) || (await tryLang("en"));
+}
+
+async function askWikidata(message) {
+  // Factos/definições no Wikidata (sem API key; CORS permitido)
+  const searchUrl =
+    `https://www.wikidata.org/w/api.php?action=wbsearchentities&search=${encodeURIComponent(
+      message
+    )}&language=pt&uselang=pt&limit=1&format=json&origin=*`;
+
+  const searchRes = await fetch(searchUrl);
+  const searchData = await searchRes.json();
+  const hit = Array.isArray(searchData?.search) ? searchData.search[0] : null;
+  if (!hit?.id) return null;
+
+  const entityUrl = `https://www.wikidata.org/wiki/Special:EntityData/${hit.id}.json`;
+  const entityRes = await fetch(entityUrl);
+  const entityData = await entityRes.json();
+  const entity = entityData?.entities?.[hit.id];
+  if (!entity) return null;
+
+  const label =
+    entity?.labels?.pt?.value ||
+    entity?.labels?.en?.value ||
+    hit.label ||
+    message;
+  const description = entity?.descriptions?.pt?.value || hit.description || "";
+
+  const wikipediaPt = entity?.sitelinks?.ptwiki?.url;
+  const wikidataPage = `https://www.wikidata.org/wiki/${hit.id}`;
+
+  // Extrai alguns factos comuns, se existirem (datas/locais dependem do item)
+  const claims = entity.claims || {};
+  const factLines = [];
+
+  const pickTime = (prop) => {
+    const snak = claims?.[prop]?.[0]?.mainsnak?.datavalue?.value;
+    const time = snak?.time;
+    if (!time) return null;
+    // Ex.: "+2002-11-10T00:00:00Z"
+    return time.replace(/^\+/, "").slice(0, 10);
+  };
+
+  const pickEntityId = (prop) =>
+    claims?.[prop]?.[0]?.mainsnak?.datavalue?.value?.id || null;
+
+  const fetchLabel = async (qid) => {
+    if (!qid) return null;
+    const url = `https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${qid}&props=labels&languages=pt|en&format=json&origin=*`;
+    const res = await fetch(url);
+    const data = await res.json();
+    const ent = data?.entities?.[qid];
+    return ent?.labels?.pt?.value || ent?.labels?.en?.value || null;
+  };
+
+  const birth = pickTime("P569"); // data de nascimento
+  const death = pickTime("P570"); // data de falecimento
+  const countryQ = pickEntityId("P17"); // país
+  const occupationQ = pickEntityId("P106"); // profissão/ocupação
+
+  if (birth) factLines.push(`• Nascimento: ${birth}`);
+  if (death) factLines.push(`• Falecimento: ${death}`);
+
+  // Buscar labels extra (em paralelo)
+  const [country, occupation] = await Promise.all([
+    fetchLabel(countryQ),
+    fetchLabel(occupationQ),
+  ]);
+  if (country) factLines.push(`• País: ${country}`);
+  if (occupation) factLines.push(`• Ocupação: ${occupation}`);
+
+  const factsBlock = factLines.length ? `\n\nAlguns factos:\n${factLines.join("\n")}` : "";
+
+  return `Pesquisa (Wikidata): ${label}${description ? ` — ${description}` : ""}${factsBlock}\n\nFonte: ${
+    wikipediaPt || wikidataPage
+  }`;
+}
+
+async function askOpenAlex(message) {
+  // Pesquisa académica gratuita (artigos/temas) via OpenAlex
+  const url = `https://api.openalex.org/works?search=${encodeURIComponent(
+    message
+  )}&per-page=1`;
+  const res = await fetch(url);
+  const data = await res.json();
+  const work = Array.isArray(data?.results) ? data.results[0] : null;
+  if (!work) return null;
+
+  const title = work?.title;
+  const year = work?.publication_year;
+  const doi = work?.doi;
+  const host = work?.primary_location?.source?.display_name;
+  const landing = work?.primary_location?.landing_page_url;
+
+  if (!title) return null;
+
+  const parts = [
+    `Pesquisa (OpenAlex): ${title}${year ? ` (${year})` : ""}`,
+    host ? `\nPublicado em: ${host}` : "",
+    doi ? `\nDOI: ${doi}` : "",
+    `\nFonte: ${landing || work?.id}`,
+  ].filter(Boolean);
+
+  return parts.join("");
+}
+
 function appendMessage(text, className) {
   const chatBox = document.getElementById("chat-box");
   const el = document.createElement("div");
@@ -200,9 +338,29 @@ async function sendMessage() {
     }
 
     if (!geminiApiKey) {
+      // Sem chave Gemini: tenta pesquisa gratuita (Wikipédia) para perguntas gerais.
+      const wiki = await askWikipedia(message);
+      if (wiki) {
+        removeTyping();
+        appendMessage(wiki, "bot-message");
+        return;
+      }
+      const wikidata = await askWikidata(message);
+      if (wikidata) {
+        removeTyping();
+        appendMessage(wikidata, "bot-message");
+        return;
+      }
+      // OpenAlex pode ajudar mesmo sem palavras-chave “académicas”
+      const openalex = await askOpenAlex(message);
+      if (openalex) {
+        removeTyping();
+        appendMessage(openalex, "bot-message");
+        return;
+      }
       removeTyping();
       appendMessage(
-        `Não encontrei essa informação na minha base local. Experimente perguntar sobre o criador, a data de criação, telefone, morada ou profissão.\n\nExemplo: "Quem te criou?" ou "Dados pessoais do criador".`,
+        `Não consegui encontrar uma resposta de pesquisa para isso agora.\n\nPode tentar reformular a pergunta (mais curta e específica) ou dar mais contexto.\n\nExemplos que normalmente funcionam:\n• \"O que é inteligência artificial?\"\n• \"Quem foi Alan Turing?\"\n• \"Explica blockchain em 3 linhas\"\n\nE claro, posso sempre responder sobre o criador: \"Dados pessoais do criador\".`,
         "bot-message"
       );
       return;
